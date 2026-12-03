@@ -129,7 +129,8 @@ To review changes before sending them, and to be able to undo them, use
 
 ## Sponsored Brands
 
-Sponsored Brands campaigns, ad groups, ads, keywords and negative keywords have the same
+Sponsored Brands campaigns, ad groups, ads, keywords, negative keywords and product targets
+have the same
 interface, under `ProfileClient.sb`:
 
 | Resource | Model | Id field | Amazon API |
@@ -139,6 +140,7 @@ interface, under `ProfileClient.sb`:
 | `sb.ads` | `SbAd` | `adId` | v4 (`/sb/v4/ads`) |
 | `sb.keywords` | `SbKeyword` | `keywordId` | v3 (`/sb/keywords`) |
 | `sb.negative_keywords` | `SbNegativeKeyword` | `keywordId` | v3 (`/sb/negativeKeywords`) |
+| `sb.targets` | `SbTarget` | `targetId` | v3 (`/sb/targets`) |
 
 ```python
 us.sb.keywords.list(campaign_ids=["303"])               # enabled and paused
@@ -152,7 +154,12 @@ us.sb.campaigns.update([{"campaignId": "303", "bidding": {
     "bidAdjustmentsByPlacement": [{"placement": "TOP_OF_SEARCH", "percentage": 60}],
 }}])
 plan = us.sb.keywords.plan_update([{"keywordId": "101", "bid": 0.95}])   # plans work too
+us.sb.targets.update([{"targetId": "404", "bid": 1.10}])   # product targets: bid and state
 ```
+
+`sb.targets` reads, updates and archives product targets. Amazon has no target id filter
+on that list, so `get` and `get_many` list the account's targets and pick by id. Creating
+targets is not supported yet.
 
 ### Building a campaign that serves
 

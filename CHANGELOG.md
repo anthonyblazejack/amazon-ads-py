@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `sb.targets` (`SbTargetsResource`, `SbTarget`): list, update and archive Sponsored
+  Brands product targets through the v3 `/sb/targets` API, and plan them like any other
+  kind (`sb.targets`, `sb_targets` in the CLI and MCP server). Amazon answers a target
+  update with HTTP 200 and two result lists instead of a 207, which the resource reads into
+  the usual per-item results, so applied rows are not reported as unanswered.
 - Contributor terms in `CONTRIBUTING.md`, and a `NOTICE` file. A pull request now carries
   an explicit licence grant wide enough to relicense, rather than a Developer Certificate
   of Origin sign-off. Under Apache-2.0 alone every contributor keeps their own copyright

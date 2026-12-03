@@ -381,3 +381,105 @@ def test_negative_keyword_create_also_drops_state(api: respx.MockRouter, us: Pro
         ]
     )
     assert "state" not in json.loads(post.calls.last.request.content)[0]
+
+
+# Invented target. Nothing here comes from a real account.
+TARGET = {
+    "targetId": 501,
+    "adGroupId": 202,
+    "campaignId": 303,
+    "expressions": [{"type": "asinSameAs", "value": "B000TEST01"}],
+    "resolvedExpressions": [{"type": "asinSameAs", "value": "B000TEST01"}],
+    "state": "enabled",
+    "bid": 0.85,
+}
+
+
+def test_target_list_follows_next_token_and_sends_filters(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    # Missing the token would silently drop every target past the first page.
+    route = api.post(f"{NA}/sb/targets/list").mock(
+        side_effect=[
+            Response(200, json={"targets": [TARGET], "nextToken": "page2"}),
+            Response(200, json={"targets": [{**TARGET, "targetId": 502}]}),
+        ]
+    )
+    found = us.sb.targets.list(campaign_ids=[303])
+    assert [t.target_id for t in found] == [501, 502]
+    first, second = (json.loads(c.request.content) for c in route.calls)
+    assert {"filterType": "CAMPAIGN_ID", "values": ["303"]} in first["filters"]
+    assert {"filterType": "TARGETING_STATE", "values": ["enabled", "paused"]} in first["filters"]
+    assert second["nextToken"] == "page2"
+
+
+def test_target_get_many_filters_by_id_itself(api: respx.MockRouter, us: ProfileClient) -> None:
+    # Amazon has no target id filter, so an unfiltered list must be narrowed here, keyed
+    # by the id as a string the way every other resource keys get_many.
+    api.post(f"{NA}/sb/targets/list").mock(
+        return_value=Response(
+            200, json={"targets": [TARGET, {**TARGET, "targetId": 502, "state": "archived"}]}
+        )
+    )
+    found = us.sb.targets.get_many([502])
+    assert list(found) == ["502"]
+    assert found["502"].state == "archived"
+
+
+def test_target_update_reads_both_result_lists_by_request_index(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    # Amazon answers 200 with its own two lists. Read as a 207 body, every row would come
+    # back unanswered and an applied plan would look like it did nothing.
+    api.post(f"{NA}/sb/targets/list").mock(
+        return_value=Response(200, json={"targets": [TARGET, {**TARGET, "targetId": 502}]})
+    )
+    put = api.put(f"{NA}/sb/targets").mock(
+        return_value=Response(
+            200,
+            json={
+                "updateTargetSuccessResults": [{"targetId": 502, "targetRequestIndex": 1}],
+                "updateTargetErrorResults": [
+                    {
+                        "targetId": 501,
+                        "targetRequestIndex": 0,
+                        "code": "INVALID_ARGUMENT",
+                        "details": "bid too low",
+                    }
+                ],
+            },
+        )
+    )
+    result = us.sb.targets.update(
+        [{"targetId": "501", "bid": 0.01}, {"targetId": "502", "bid": 0.95, "state": "PAUSED"}]
+    )
+    assert [(s.index, s.id) for s in result.successes] == [(1, "502")]
+    assert [(e.index, e.code, e.message) for e in result.errors] == [
+        (0, "INVALID_ARGUMENT", "bid too low")
+    ]
+    assert json.loads(put.calls.last.request.content) == {
+        "targets": [
+            {"targetId": 501, "adGroupId": 202, "campaignId": 303, "bid": 0.01},
+            {"targetId": 502, "adGroupId": 202, "campaignId": 303, "bid": 0.95, "state": "paused"},
+        ]
+    }
+
+
+def test_target_plan_applies_through_the_resource_kind(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    # The plan reads lower-case state and the bid as before values; the drift check then
+    # compares them with a fresh read, so both reads must agree on the shape.
+    api.post(f"{NA}/sb/targets/list").mock(return_value=Response(200, json={"targets": [TARGET]}))
+    api.put(f"{NA}/sb/targets").mock(
+        return_value=Response(
+            200,
+            json={"updateTargetSuccessResults": [{"targetId": 501, "targetRequestIndex": 0}]},
+        )
+    )
+    plan = us.resource("sb.targets").plan_update([{"targetId": "501", "bid": 1.1}])
+    assert [(c.id, c.before, c.after) for c in plan.changes] == [
+        ("501", {"bid": 0.85}, {"bid": 1.1})
+    ]
+    applied = plan.apply(us, check_drift=True)
+    assert all(r.ok for r in applied.results.values())

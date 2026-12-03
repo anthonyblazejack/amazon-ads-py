@@ -111,6 +111,12 @@ comes back as a per-item 207 error. The limits below were read from that page on
   states. The v3.2 list media types (application/vnd.sbkeyword.v3.2+json,
   application/vnd.sbnegativekeyword.v3.2+json) work. This client's sb.keywords and
   sb.negative_keywords handle all of that and take plans like Sponsored Products.
+- Product targets are on v3 as well, on a third contract: POST /sb/targets/list takes a
+  "filters" array (TARGETING_STATE, CAMPAIGN_ID, AD_GROUP_ID, CREATIVE_TYPE) with
+  nextToken paging and has no target id filter, and PUT /sb/targets takes
+  {"targets": [...]} and answers HTTP 200 (not 207) with updateTargetSuccessResults and
+  updateTargetErrorResults matched to the request by targetRequestIndex. This client's
+  sb.targets filters by id after listing and reads those two lists as per-item results.
 - A campaign's top-of-search premium is readable and writable only through
   bidding.bidAdjustmentsByPlacement on /sb/v4/campaigns. The advertising console's
   campaign settings page does not show it.

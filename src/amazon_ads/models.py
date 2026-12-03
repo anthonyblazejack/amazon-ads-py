@@ -259,6 +259,20 @@ class SbKeyword(ApiModel):
     bid: float | None = None
 
 
+class SbTarget(ApiModel):
+    """A Sponsored Brands product target (v3). Ids are integers and ``state`` is lower case
+    (``enabled``, ``paused``, ``archived``). ``expressions`` holds what was targeted, for
+    example ``[{"type": "asinSameAs", "value": "B000000000"}]``."""
+
+    target_id: int | None = None
+    campaign_id: int | None = None
+    ad_group_id: int | None = None
+    expressions: list[dict[str, Any]] | None = None
+    resolved_expressions: list[dict[str, Any]] | None = None
+    state: str | None = None
+    bid: float | None = None
+
+
 class SbNegativeKeyword(ApiModel):
     """A Sponsored Brands negative keyword (v3): ``negativeExact`` or ``negativePhrase``,
     and only ``enabled`` or ``archived`` (it cannot be paused)."""

@@ -53,6 +53,7 @@ ENTITIES = {
     "sb-ads": "sb_ads",
     "sb-keywords": "sb_keywords",
     "sb-negative-keywords": "sb_negative_keywords",
+    "sb-targets": "sb_targets",
 }
 
 # Columns shown in table output; --json always prints every field.
@@ -72,6 +73,7 @@ TABLE_COLUMNS = {
     "sb_ads": ["adId", "adGroupId", "name", "state", "creative"],
     "sb_keywords": ["keywordId", "adGroupId", "keywordText", "matchType", "state", "bid"],
     "sb_negative_keywords": ["keywordId", "adGroupId", "keywordText", "matchType", "state"],
+    "sb_targets": ["targetId", "adGroupId", "expressions", "state", "bid"],
 }
 
 

@@ -502,7 +502,11 @@ def _label_from(data: dict[str, Any]) -> str | None:
         if data.get(key):
             match = data.get("matchType")
             return f"{data[key]} [{match}]" if match else str(data[key])
-    expression = data.get("expression")
+    # Sponsored Products targets carry "expression"; Sponsored Brands targets carry
+    # "resolvedExpressions" (readable text) and "expressions".
+    expression = (
+        data.get("expression") or data.get("resolvedExpressions") or data.get("expressions")
+    )
     if isinstance(expression, list) and expression:
         return ", ".join(f"{e.get('type')}={e.get('value')}" for e in expression)
     return None

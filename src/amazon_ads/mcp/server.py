@@ -63,6 +63,7 @@ ENTITIES = (
     "sb_ads",
     "sb_keywords",
     "sb_negative_keywords",
+    "sb_targets",
 )
 
 INSTRUCTIONS = """\
@@ -170,8 +171,8 @@ class AdsTools:
 
         entity: campaigns, ad_groups, keywords, targets, negative_keywords,
         negative_targets, campaign_negative_keywords, campaign_negative_targets,
-        product_ads, portfolios, sb_campaigns, sb_ad_groups, sb_ads, sb_keywords or
-        sb_negative_keywords.
+        product_ads, portfolios, sb_campaigns, sb_ad_groups, sb_ads, sb_keywords,
+        sb_negative_keywords or sb_targets.
         States default to enabled and paused (enabled only for sb_negative_keywords);
         include_archived lists every state. Sponsored Brands keyword states are lower
         case. text_contains filters keywords, names and ASINs case-insensitively after
@@ -429,7 +430,8 @@ class AdsTools:
         e.g. {"keywordId": "123", "bid": 0.45} or {"targetId": "9", "state": "PAUSED"}.
         entity takes the same names as list_entities, including sb_campaigns (budget,
         state, and "bidding" for placement premiums: send the whole bidding object),
-        sb_keywords (bid, state) and sb_negative_keywords (state)."""
+        sb_keywords (bid, state), sb_negative_keywords (state) and sb_targets (bid,
+        state)."""
         plan = self._resource(market, entity).plan_update(changes, note=note)
         return self._present(plan)
 
