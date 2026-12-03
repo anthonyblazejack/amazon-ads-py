@@ -483,3 +483,22 @@ def test_target_plan_applies_through_the_resource_kind(
     ]
     applied = plan.apply(us, check_drift=True)
     assert all(r.ok for r in applied.results.values())
+
+
+def test_target_list_stays_within_amazons_three_filters(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    # Amazon allows three filters, each type once. Every state is the same as no state
+    # filter, so it is left out; a fourth filter is refused here rather than sent as a 400.
+    route = api.post(f"{NA}/sb/targets/list").mock(return_value=Response(200, json={"targets": []}))
+    us.sb.targets.list(
+        campaign_ids=[303], ad_group_ids=[202], states=None, filters={"CREATIVE_TYPE": ["video"]}
+    )
+    sent = json.loads(route.calls.last.request.content)["filters"]
+    assert sorted(f["filterType"] for f in sent) == ["AD_GROUP_ID", "CAMPAIGN_ID", "CREATIVE_TYPE"]
+    with pytest.raises(ValueError, match="at most 3"):
+        us.sb.targets.list(
+            campaign_ids=[303], ad_group_ids=[202], filters={"CREATIVE_TYPE": ["video"]}
+        )
+    with pytest.raises(ValueError, match="TARGETING_STATE"):
+        us.sb.targets.list(filters={"TARGETING_STATE": ["archived"]})

@@ -389,6 +389,7 @@ _TARGET_UPDATE_ACCEPT = "application/vnd.updatetargetsresponse.v3+json"
 _TARGET_STATES = ("enabled", "paused", "archived")
 # The list endpoint takes at most 100 values in one campaign or ad group filter.
 _TARGET_FILTER_LIMIT = 100
+_TARGET_MAX_FILTERS = 3
 _TARGET_INT_FIELDS = ("targetId", "adGroupId", "campaignId")
 
 
@@ -433,21 +434,38 @@ class SbTargetsResource(SpResource[SbTarget]):
             if ad_group_ids is not None
             else [None]
         )
+        # Amazon takes at most three filters and each filter type once. Asking for every state
+        # is the same as no state filter, so that one is left out and leaves room for the others.
         extra = [{"filterType": k, "values": list(v)} for k, v in (filters or {}).items()]
+        built = {"TARGETING_STATE"} if states is not None else set()
+        built |= {"CAMPAIGN_ID"} if campaign_ids is not None else set()
+        built |= {"AD_GROUP_ID"} if ad_group_ids is not None else set()
+        clash = built & {f["filterType"] for f in extra}
+        if clash:
+            raise ValueError(
+                f"pass {', '.join(sorted(clash))} through its own argument, not filters"
+            )
+        if len(built) + len(extra) > _TARGET_MAX_FILTERS:
+            raise ValueError(
+                f"Sponsored Brands target lists take at most {_TARGET_MAX_FILTERS} filters; "
+                "list with fewer and filter the rest yourself"
+            )
         for campaign_chunk in campaign_chunks:
             for group_chunk in group_chunks:
                 if (campaign_chunk is not None and not campaign_chunk) or (
                     group_chunk is not None and not group_chunk
                 ):
                     continue
-                request_filters: builtins.list[dict[str, Any]] = [
-                    {"filterType": "TARGETING_STATE", "values": wanted},
-                    *extra,
-                ]
+                request_filters: builtins.list[dict[str, Any]] = list(extra)
+                if states is not None:
+                    request_filters.append({"filterType": "TARGETING_STATE", "values": wanted})
                 if campaign_chunk is not None:
                     request_filters.append({"filterType": "CAMPAIGN_ID", "values": campaign_chunk})
                 if group_chunk is not None:
-                    request_filters.append({"filterType": "AD_GROUP_ID", "values": group_chunk})
+                    # The spec types ad group ids here as integers, campaign ids as strings.
+                    request_filters.append(
+                        {"filterType": "AD_GROUP_ID", "values": [int(g) for g in group_chunk]}
+                    )
                 body: dict[str, Any] = {"filters": request_filters}
                 if page_size:
                     body["maxResults"] = page_size
