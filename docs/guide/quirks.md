@@ -186,6 +186,16 @@ comes back as a per-item 207 error. The limits below were read from that page on
 - GET /pageAsins (listAsins) is about the ASINs on a store page URL, not the ASINs a brand
   owns: with no pageUrl it answers PAGE_ASINS_INVALID_URL. It cannot tell you whether the
   check above will accept a product.
+- The creative update replaces the creative; it does not patch it. asins and brandName are
+  required by the manualCollection schema, and a field left out of the body is not inherited
+  from the version before it, so an update that names only a title publishes a creative
+  without the ASINs it had. The endpoint also answers 207 SUCCESS for a body it understands
+  only in part, so a key its schema does not list is applied as nothing while the answer
+  reads as success; this client refuses such a key, and refuses a creative whose only keys
+  are the read-only ones a read adds (collectionType, creativeStatus, creativeVersion,
+  type), rather than sending a body that changes nothing. autoCollection takes none of
+  asins, landingPage or title: moving an autoCollection ad's landing page is not something
+  this endpoint can do.
 - POST /sb/ads/creatives/list answers 404 NOT_FOUND, "No creative version found for
   creativeId: <id> and startVersion: null", for an ad whose creative has never been written
   through this API, even while a read of the ad returns that creative with

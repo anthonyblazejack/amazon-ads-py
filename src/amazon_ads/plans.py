@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,11 +77,10 @@ class PlanResult:
             for success in result.successes:
                 change = self._changes_by_key[key][success.index]
                 if op == "update":
-                    inverted, warning = _invert_update(change)
+                    inverted, notes = _invert_update(change)
                     if inverted:
                         changes.append(inverted)
-                    if warning:
-                        warnings.append(warning)
+                    warnings.extend(notes)
                 elif op == "create" and success.id:
                     changes.append(
                         PlannedChange(
@@ -235,11 +234,10 @@ class ChangePlan:
                     " here; use PlanResult.rollback_plan() after applying"
                 )
                 continue
-            inverted, warning = _invert_update(change)
+            inverted, notes = _invert_update(change)
             if inverted:
                 changes.append(inverted)
-            if warning:
-                warnings.append(warning)
+            warnings.extend(notes)
         return ChangePlan.new(
             profile_id=self.profile_id,
             country_code=self.country_code,
@@ -364,28 +362,47 @@ class ChangePlan:
         return cls.from_json(Path(path).expanduser().read_text())
 
 
-def _invert_update(change: PlannedChange) -> tuple[PlannedChange | None, str | None]:
+# Fields an update carries to reach the right endpoint rather than to describe a change.
+# They have no previous value and are never compared against the live account, so an
+# inverted update has to copy them from the change it reverses; without them the write is
+# refused before anything is sent.
+ROUTING_FIELDS: Mapping[str, frozenset[str]] = {"sb.ads": frozenset({"adFormat"})}
+
+
+def _invert_update(change: PlannedChange) -> tuple[PlannedChange | None, list[str]]:
     """Reverse one update. Fields with no previous value cannot be restored by an update,
     because Amazon's handling of an explicit ``null`` is undocumented, so they are skipped
     and reported."""
     restorable = {k: v for k, v in change.before.items() if v is not None}
     skipped = [k for k, v in change.before.items() if v is None]
-    warning = (
-        f"{change.kind} {change.id}: no previous value for {', '.join(skipped)}"
+    notes = (
+        [f"{change.kind} {change.id}: no previous value for {', '.join(skipped)}"]
         if skipped
-        else None
+        else []
     )
     if not restorable:
-        return None, warning
+        return None, notes
+    after = dict(restorable)
+    for routing in ROUTING_FIELDS.get(change.kind, frozenset()):
+        if routing in change.after:
+            after[routing] = change.after[routing]
+    if change.kind == "sb.ads" and "creative" in restorable:
+        notes.append(
+            f"{change.kind} {change.id}: a creative update publishes a new version that"
+            " Amazon moderates, and a read returns the version still serving, so this"
+            " row's before value does not match the live creative until the new version"
+            " is published; it also restores the previous landing page, which Amazon may"
+            " refuse if it rejected that landing page before"
+        )
     return (
         PlannedChange(
             kind=change.kind,
             id=change.id,
             before={k: change.after.get(k) for k in restorable},
-            after=restorable,
+            after=after,
             label=change.label,
         ),
-        warning,
+        notes,
     )
 
 

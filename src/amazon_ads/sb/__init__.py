@@ -145,6 +145,12 @@ CREATIVE_UPDATABLE: Mapping[str, frozenset[str]] = {
     ),
 }
 
+# Keys a creative read returns that no update body accepts. They are dropped rather than
+# sent back, so a caller can pass a creative it has just read. Any other unrecognised key
+# is refused instead of dropped: the whole point of this module's creative handling is
+# that a field Amazon will not apply must never be reported as applied.
+CREATIVE_READ_ONLY = frozenset({"collectionType", "creativeStatus", "creativeVersion", "type"})
+
 # Amazon answers a creative update under "creatives", not under "ads" as the request is
 # sent, and names the new version in each success entry.
 CREATIVES_RESULT_KEY = "creatives"
@@ -283,12 +289,37 @@ class SbAdsResource(SpResource[SbAd]):
 
     @staticmethod
     def _creative_payload(payload: Mapping[str, Any], wanted: Mapping[str, Any]) -> dict[str, Any]:
+        """The creative body for one ad, refusing anything the endpoint would not apply.
+
+        The endpoint replaces the creative rather than patching it, so a field left out is
+        not inherited from the previous version. A key this format's update schema does not
+        list is therefore refused, not filtered away: dropping it would send a body Amazon
+        answers with success while applying something other than what was asked for, which
+        is the failure this whole path exists to prevent. The keys a read adds and no
+        update takes are the one exception and are dropped quietly.
+        """
+        ad_format = str(payload["adFormat"])
         creative = dict(wanted.get("creative") or {})
         landing_page = wanted.get("landingPage") or creative.get("landingPage")
         if landing_page is not None:
             creative["landingPage"] = landing_page
-        allowed = CREATIVE_UPDATABLE[str(payload["adFormat"])]
-        return {k: v for k, v in creative.items() if k in allowed}
+        allowed = CREATIVE_UPDATABLE[ad_format]
+        refused = sorted(set(creative) - allowed - CREATIVE_READ_ONLY)
+        if refused:
+            raise ValueError(
+                f"a {ad_format} creative does not take {', '.join(refused)}"
+                f" ({payload.get('adId')}); Amazon's update schema for this format accepts"
+                f" {', '.join(sorted(allowed))}, and a field it does not accept is dropped"
+                " with the answer still reporting success"
+            )
+        body = {k: v for k, v in creative.items() if k in allowed}
+        if not body:
+            raise ValueError(
+                f"a creative update for ad {payload.get('adId')} names no field this"
+                f" {ad_format} endpoint can apply; it would report success and change"
+                " nothing"
+            )
+        return body
 
     def creatives(
         self,

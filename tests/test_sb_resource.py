@@ -10,6 +10,7 @@ from httpx import Request, Response
 from amazon_ads import AmazonAds, ProfileClient
 from amazon_ads.mcp.server import AdsTools
 from amazon_ads.models import Profile
+from amazon_ads.plans import ChangePlan, PlannedChange
 from tests.conftest import NA, US_PROFILE
 
 # Invented ids and keywords. Nothing here comes from a real account.
@@ -748,3 +749,107 @@ def test_target_list_stays_within_amazons_three_filters(
         )
     with pytest.raises(ValueError, match="TARGETING_STATE"):
         us.sb.targets.list(filters={"TARGETING_STATE": ["archived"]})
+
+
+def test_a_creative_field_the_format_cannot_apply_is_refused_not_dropped(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """A field Amazon will not apply must never be reported as applied.
+
+    The creative endpoint replaces the creative instead of patching it and answers 207
+    SUCCESS for a body it only partly understands, so a key this format's update schema
+    does not list has to stop the call. Filtering it away silently is how a caller ends up
+    told that a change landed when the live ad still shows the old value.
+    """
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    with pytest.raises(ValueError, match="does not take asinExclusions"):
+        us.sb.ads.update(
+            [
+                {
+                    "adId": "505",
+                    "adFormat": "manualCollection",
+                    "creative": {**MANUAL_CREATIVE, "asinExclusions": ["B000000009"]},
+                }
+            ]
+        )
+
+
+def test_an_auto_collection_landing_page_is_refused(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """autoCollection's update schema has no landingPage, asins or title.
+
+    Asking to move an autoCollection ad's landing page used to send an empty creative and
+    report success, which is the same silent loss as sending a creative to PUT /sb/v4/ads.
+    """
+    api.post(f"{NA}/sb/ads/creatives/autoCollection").mock(return_value=creatives_ok())
+
+    with pytest.raises(ValueError, match="does not take landingPage"):
+        us.sb.ads.update(
+            [
+                {
+                    "adId": "505",
+                    "adFormat": "autoCollection",
+                    "landingPage": {"pageType": "STORE", "url": "https://example.test/store"},
+                }
+            ]
+        )
+
+
+def test_a_creative_of_read_only_fields_alone_is_refused(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """Read-only keys are dropped, so a creative holding nothing else would send an empty
+    body: accepted by Amazon, applying nothing, reported as applied."""
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    with pytest.raises(ValueError, match="names no field"):
+        us.sb.ads.update(
+            [
+                {
+                    "adId": "505",
+                    "adFormat": "manualCollection",
+                    "creative": {"creativeStatus": "PUBLISHED", "creativeVersion": "1"},
+                }
+            ]
+        )
+
+
+def test_the_rollback_of_a_creative_update_can_be_sent(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """The generated rollback of a creative update has to reach the creative endpoint.
+
+    adFormat picks that endpoint and is not a field of the ad, so it has no before value
+    and the inversion used to leave it out; the rollback then raised before sending
+    anything, which left an applied creative change with no working undo.
+    """
+    forward = ChangePlan.new(
+        profile_id="1",
+        country_code="US",
+        changes=[
+            PlannedChange(
+                kind="sb.ads",
+                id="505",
+                op="update",
+                before={"creative": dict(MANUAL_CREATIVE)},
+                after={
+                    "adFormat": "manualCollection",
+                    "creative": {**MANUAL_CREATIVE, "title": "Three more mysteries"},
+                },
+            )
+        ],
+    )
+
+    rollback = forward.inverse()
+    assert rollback.changes[0].after["adFormat"] == "manualCollection"
+    assert "adFormat" not in rollback.changes[0].before
+    assert any("published" in w for w in rollback.warnings)
+
+    post = api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+    item = dict(rollback.changes[0].after)
+    result = us.sb.ads.update([{"adId": rollback.changes[0].id, **item}])
+
+    assert result.ok
+    assert json.loads(post.calls.last.request.content)["ads"][0]["creative"] == MANUAL_CREATIVE

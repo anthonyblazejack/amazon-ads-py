@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The rollback of a Sponsored Brands creative update can now be applied. `adFormat` picks
+  the endpoint a creative change is sent to rather than describing a change, so it has no
+  `before` value and the inversion left it out; the rollback then raised before sending
+  anything, leaving an applied creative change with no working undo. `ChangePlan.inverse()`
+  and `PlanResult.rollback_plan()` copy such routing fields from the change they reverse,
+  and warn that a creative rollback does not match the live creative until the new version
+  has cleared moderation, and that it restores the landing page that was there before.
+
+- A creative field the chosen format's update schema does not list is refused instead of
+  dropped. The endpoint replaces the creative rather than patching it and answers 207
+  SUCCESS for a body it understands only in part, so a dropped field was reported as
+  applied while the live ad kept its old value: the same silent loss as sending a creative
+  to `PUT /sb/v4/ads`. A creative whose only keys are the read-only ones a read adds is
+  refused for the same reason. In particular an `autoCollection` ad's landing page, which
+  that format's schema has no field for, no longer sends an empty creative and reports
+  success.
+
 ### Added
 
 - `sb.ads.creatives(ad_id)`: every creative version of one Sponsored Brands ad, through
