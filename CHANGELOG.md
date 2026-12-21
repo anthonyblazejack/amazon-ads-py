@@ -33,6 +33,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Recorded what AUTHOR_LANDING_PAGE_ASINS_NOT_BELONG_TO_BRAND actually means, after an
+  earlier note in `notes.py` read it as a brand-catalog problem with nothing to fix in the
+  request. It is the landing page, as the message says: an author account sending
+  `landingPage {"pageType": "PRODUCT_LIST"}` makes the ad's own products the landing page,
+  and one product Amazon does not count as the brand's refuses the whole write; the same
+  creative is accepted unchanged with a store landing page. The note now also says what the
+  error is not (the product answers ELIGIBLE, the brand is listed by `GET /brands`, and an
+  account with no Store at all still has an author store URL this check accepts), that
+  `GET /pageAsins` cannot answer the question, and that `POST /sb/ads/creatives/list`
+  answers 404 for an ad whose creative was never written through this API even though a read
+  of the ad returns it as PUBLISHED.
+
 - A Sponsored Brands ad update no longer reports a creative change as applied without
   making it. `sb.ads` listed `creative` and `landingPage` as updatable and sent them to
   `PUT /sb/v4/ads`, whose request schema is `adId`, `name` and `state`. Amazon drops the

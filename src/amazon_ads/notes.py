@@ -175,13 +175,27 @@ comes back as a per-item 207 error. The limits below were read from that page on
   creativeStatus such as SUBMITTED_FOR_MODERATION, REJECTED_BY_MODERATION or PUBLISHED. Its
   creativeTypeFilter has no MANUAL_COLLECTION value, so do not filter a manual collection
   ad by type.
-- An author account can be refused a collection ad over one ASIN:
-  AUTHOR_LANDING_PAGE_ASINS_NOT_BELONG_TO_BRAND, "Landing Page has ASIN(s) that do not
-  belong to the Author brand", names the landing page but is raised for a product in the
-  creative that the brand does not own in that marketplace. The same ASIN can be accepted
-  in one marketplace and refused in another, and a different edition of the same book (a
-  Kindle beside a paperback) can be accepted in its place, so the cause is the brand's
-  catalog rather than the request. There is nothing to fix in the payload.
+- AUTHOR_LANDING_PAGE_ASINS_NOT_BELONG_TO_BRAND, "Landing Page has ASIN(s) that do not
+  belong to the Author brand", means the landing page and not the creative. An author
+  account sending landingPage {"pageType": "PRODUCT_LIST"} is making the ad's own products
+  the landing page, and Amazon then checks each of them against the author brand; one
+  product it does not count as the brand's refuses the whole write, on a create and on a
+  creative update alike. The same creative is accepted unchanged with a store landing page,
+  {"pageType": "STORE", "url": <the author's store URL>}. Sending no landingPage at all is
+  refused exactly like a product list. Before reading this as a catalog problem, note what
+  it is not: the product answers ELIGIBLE from POST /eligibility/product/list, the brand is
+  listed by GET /brands, and the account may have no Store at all (POST
+  /brand/stores/v1/stores/list returning none) and still be given an author store URL that
+  this check accepts. A brandId from GET /brands reads 20|204|<ASIN>_<marketplace>, and that
+  ASIN is the author store the URL is built from. The same product can also be accepted in
+  another marketplace with a product list, so the check is per marketplace.
+- GET /pageAsins (listAsins) is about the ASINs on a store page URL, not the ASINs a brand
+  owns: with no pageUrl it answers PAGE_ASINS_INVALID_URL. It cannot tell you whether the
+  check above will accept a product.
+- POST /sb/ads/creatives/list answers 404 NOT_FOUND, "No creative version found for
+  creativeId: <id> and startVersion: null", for an ad whose creative has never been written
+  through this API, even while a read of the ad returns that creative with
+  creativeStatus PUBLISHED. A 404 there is not proof that an ad has no creative.
 
 ## Billing invoices (GET /invoices, GET /invoices/{invoiceId})
 - Both answer 406 Not Acceptable with an empty body to the only Accept type their spec
