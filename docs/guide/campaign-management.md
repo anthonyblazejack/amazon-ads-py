@@ -137,7 +137,7 @@ interface, under `ProfileClient.sb`:
 |---|---|---|---|
 | `sb.campaigns` | `SbCampaign` | `campaignId` | v4 (`/sb/v4/campaigns`) |
 | `sb.ad_groups` | `SbAdGroup` | `adGroupId` | v4 (`/sb/v4/adGroups`) |
-| `sb.ads` | `SbAd` | `adId` | v4 (`/sb/v4/ads`) |
+| `sb.ads` | `SbAd` | `adId` | v4 (`/sb/v4/ads`, creatives on `/sb/ads/creatives`) |
 | `sb.keywords` | `SbKeyword` | `keywordId` | v3 (`/sb/keywords`) |
 | `sb.negative_keywords` | `SbNegativeKeyword` | `keywordId` | v3 (`/sb/negativeKeywords`) |
 | `sb.targets` | `SbTarget` | `targetId` | v3 (`/sb/targets`) |
@@ -197,7 +197,52 @@ us.sb.ads.create([{
 create endpoint, so the field picks one and is left out of the body. It defaults to
 `productCollection`. One `create` call cannot mix formats, because Amazon numbers per-item
 results by their position in the request, so two endpoints would renumber them; send one
-call per format. Listing, updating and archiving ads all use the shared `/sb/v4/ads`.
+call per format. Listing and archiving ads use the shared `/sb/v4/ads`.
+
+### Changing an ad's creative
+
+`PUT /sb/v4/ads` accepts an ad's `adId`, `name` and `state`, and nothing else. A creative
+sent there is dropped, and Amazon still answers 207 `SUCCESS` for the item: no error, no
+warning, the ad keeps its old products and headline, and only `lastUpdateDate` moves. A
+write that reports as applied and changes nothing is the worst failure this library can
+pass on, so `update` never sends a creative that way. It splits a call by the fields each
+item carries:
+
+```python
+us.sb.ads.update([{"adId": ad_id, "state": "PAUSED"}])          # PUT /sb/v4/ads
+
+us.sb.ads.update([{                                             # POST /sb/ads/creatives/...
+    "adId": ad_id,
+    "adFormat": "manualCollection",
+    "creative": {
+        "brandName": "Invented Books",
+        "title": "Three mysteries to start with",
+        "asins": ["B000000002", "B000000001", "B000000003"],
+    },
+    "landingPage": {"pageType": "PRODUCT_LIST"},
+}])
+```
+
+A creative change needs `adFormat`, because both the endpoint and the fields it accepts
+come from the format. Amazon's v4 spec gives an update body for `manualCollection` and
+`autoCollection` only, so this library refuses the other formats rather than guessing at a
+shape and risking the same silent success. One item changes either its creative or its name
+and state, not both: they go to different endpoints, and one item cannot be reported at one
+index in two answers. A `landingPage` given on the ad is folded into the creative, where
+this endpoint wants it, and creative fields a read returns but the update schema does not
+name (`creativeStatus`, `creativeVersion`, the collection type) are dropped.
+
+The endpoint publishes a **new creative version**, which Amazon then moderates. A read of
+the ad returns the published creative alone, so an ad awaiting moderation reads exactly
+like one whose update was lost. `creatives` is how to tell them apart:
+
+```python
+for version in us.sb.ads.creatives(ad_id):
+    print(version["creativeVersion"], version["creativeStatus"])
+```
+
+`creativeStatus` runs through `SUBMITTED_FOR_MODERATION` and
+`APPROVED_BY_MODERATION` or `REJECTED_BY_MODERATION` to `PUBLISHED`.
 
 An ad group takes no bid: the bid lives on the campaign's keywords, so an ad group is only
 a name, a state and its campaign id. The creative and landing page belong to the ad, so

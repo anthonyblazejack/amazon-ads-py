@@ -356,20 +356,36 @@ class SpResource(Generic[M]):
         return {k: v for k, v in payload.items() if k in self.spec.updatable}
 
     def _write(
-        self, method: str, path: str, payloads: builtins.list[dict[str, Any]]
+        self,
+        method: str,
+        path: str,
+        payloads: builtins.list[dict[str, Any]],
+        *,
+        request_key: str | None = None,
+        result_key: str | None = None,
+        result_id_field: str | None = None,
+        media_type: str | None = None,
     ) -> BatchResult[dict[str, Any]]:
+        """Send one write and read its 207 answer.
+
+        ``request_key`` and ``result_key`` name the wrapper the request and the answer use.
+        They are the entity's collection key on every endpoint but one: Sponsored Brands
+        creative updates are sent as ``{"ads": [...]}`` and answered under ``"creatives"``.
+        """
         return self._send(
             payloads,
             lambda chunk: self._client.request(
                 method,
                 path,
-                json={self.spec.collection_key: chunk},
-                content_type=self.spec.media_type,
+                json={request_key or self.spec.collection_key: chunk},
+                content_type=media_type or self.spec.media_type,
             ).json(),
             # Re-sending an update or archive sets the same values again. Re-sending a
             # create after an internal error could make a second copy, so creates are only
             # retried when Amazon said it throttled them.
             repeatable=method != "POST",
+            result_key=result_key,
+            result_id_field=result_id_field,
         )
 
     def _send(
@@ -378,6 +394,8 @@ class SpResource(Generic[M]):
         send_chunk: Callable[[builtins.list[dict[str, Any]]], Any],
         *,
         repeatable: bool,
+        result_key: str | None = None,
+        result_id_field: str | None = None,
     ) -> BatchResult[dict[str, Any]]:
         """Send items in chunks of the batch limit and parse every 207 answer.
 
@@ -397,8 +415,8 @@ class SpResource(Generic[M]):
                 parsed = parse_multi_status(
                     send_chunk(sent),
                     sent,
-                    entity_key=self.spec.collection_key,
-                    id_field=self.spec.success_id_field,
+                    entity_key=result_key or self.spec.collection_key,
+                    id_field=result_id_field or self.spec.success_id_field,
                 )
                 for success in parsed.successes:
                     original = chunk[success.index][0] if success.index < len(chunk) else -1

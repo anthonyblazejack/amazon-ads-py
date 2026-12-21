@@ -325,6 +325,252 @@ def test_ad_update_and_list_use_the_shared_v4_contract(
     }
 
 
+# The creative on a manual collection ad, as its own update endpoint spells it.
+MANUAL_CREATIVE = {
+    "brandName": "Invented Books",
+    "title": "Three mysteries to start with",
+    "asins": ["B000000001", "B000000002", "B000000003"],
+}
+
+
+def creatives_ok(ad_id: str = "505", version: str = "2") -> Response:
+    return Response(
+        207,
+        json={
+            "creatives": {
+                "success": [{"index": 0, "adId": ad_id, "creativeVersion": version}],
+                "error": [],
+            }
+        },
+    )
+
+
+def test_ad_update_sends_a_creative_to_the_creative_endpoint_and_never_to_the_ad_row(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """PUT /sb/v4/ads accepts adId, name and state only. Amazon drops a creative sent
+    there and still answers 207 SUCCESS, so the ad keeps its old products while the write
+    reports as applied. Routing it to the creative endpoint is what makes the change real.
+    """
+    put = api.put(f"{NA}/sb/v4/ads").mock(
+        return_value=Response(207, json={"ads": {"success": [{"index": 0, "adId": "505"}]}})
+    )
+    post = api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    result = us.sb.ads.update(
+        [{"adId": "505", "adFormat": "manualCollection", "creative": MANUAL_CREATIVE}]
+    )
+
+    assert result.ok
+    assert not put.called
+    assert json.loads(post.calls.last.request.content) == {
+        "ads": [{"adId": "505", "creative": MANUAL_CREATIVE}]
+    }
+    assert post.calls.last.request.headers["Content-Type"] == (
+        "application/vnd.sbadresource.v4+json"
+    )
+
+
+def test_ad_update_reads_the_successes_amazon_returns_under_creatives(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """The creative endpoint answers under "creatives" while the request is sent under
+    "ads". Parsing the answer with the request's key finds no results, so a published
+    creative version would be reported back as nothing having happened.
+    """
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok(version="4"))
+
+    result = us.sb.ads.update(
+        [{"adId": "505", "adFormat": "manualCollection", "creative": MANUAL_CREATIVE}]
+    )
+
+    assert result.ok
+    assert [(s.index, s.id) for s in result.successes] == [(0, "505")]
+
+
+def test_ad_update_drops_the_creative_fields_read_back_but_not_accepted(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """A read returns collectionType, creativeStatus and creativeVersion inside the
+    creative, and a caller editing an ad naturally sends the object straight back. The
+    update schema names none of them, so they are dropped rather than risking the request.
+    """
+    post = api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    us.sb.ads.update(
+        [
+            {
+                "adId": "505",
+                "adFormat": "manualCollection",
+                "creative": {
+                    **MANUAL_CREATIVE,
+                    "type": "MANUAL_COLLECTION",
+                    "collectionType": "THEMED",
+                    "creativeStatus": "PUBLISHED",
+                    "creativeVersion": "1",
+                },
+            }
+        ]
+    )
+
+    assert json.loads(post.calls.last.request.content)["ads"][0]["creative"] == MANUAL_CREATIVE
+
+
+def test_ad_update_folds_an_ad_level_landing_page_into_the_creative(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """A read returns landingPage beside the creative on the ad, while the update endpoint
+    takes it inside the creative. Passing a read straight back would drop the landing page.
+    """
+    post = api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+    page = {"pageType": "PRODUCT_LIST"}
+
+    us.sb.ads.update(
+        [
+            {
+                "adId": "505",
+                "adFormat": "manualCollection",
+                "creative": MANUAL_CREATIVE,
+                "landingPage": page,
+            }
+        ]
+    )
+
+    assert json.loads(post.calls.last.request.content)["ads"][0]["creative"] == {
+        **MANUAL_CREATIVE,
+        "landingPage": page,
+    }
+
+
+def test_ad_update_keeps_every_result_at_the_index_the_caller_gave_it(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """One call split across two endpoints gets two answers, each numbering its items from
+    zero. Without remapping, a caller matching results to its own list by index would read
+    a creative failure against the wrong ad.
+    """
+    api.put(f"{NA}/sb/v4/ads").mock(
+        return_value=Response(207, json={"ads": {"success": [{"index": 0, "adId": "606"}]}})
+    )
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(
+        return_value=Response(
+            207,
+            json={
+                "creatives": {
+                    "success": [{"index": 1, "adId": "707", "creativeVersion": "2"}],
+                    "error": [
+                        {
+                            "index": 0,
+                            "errors": [
+                                {
+                                    "errorType": "invalidInputError",
+                                    "errorValue": {"message": {"message": "bad asin"}},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            },
+        )
+    )
+
+    result = us.sb.ads.update(
+        [
+            {"adId": "505", "adFormat": "manualCollection", "creative": MANUAL_CREATIVE},
+            {"adId": "606", "state": "PAUSED"},
+            {"adId": "707", "adFormat": "manualCollection", "creative": MANUAL_CREATIVE},
+        ]
+    )
+
+    assert [e.index for e in result.errors] == [0]
+    assert [(s.index, s.id) for s in result.successes] == [(1, "606"), (2, "707")]
+
+
+def test_ad_update_refuses_one_item_that_changes_both_its_name_and_its_creative(
+    us: ProfileClient,
+) -> None:
+    """The two go to different endpoints, and Amazon numbers results by position in each
+    request, so one item cannot be reported at one index twice. Splitting it silently
+    would hide a half-applied change.
+    """
+    with pytest.raises(ValueError, match="not both in one item"):
+        us.sb.ads.update(
+            [
+                {
+                    "adId": "505",
+                    "adFormat": "manualCollection",
+                    "name": "renamed",
+                    "creative": MANUAL_CREATIVE,
+                }
+            ]
+        )
+
+
+def test_ad_update_needs_an_ad_format_before_it_can_send_a_creative(
+    us: ProfileClient,
+) -> None:
+    """The endpoint path and the fields it accepts both come from the format. Guessing one
+    would post a creative to another format's endpoint.
+    """
+    with pytest.raises(ValueError, match="needs adFormat"):
+        us.sb.ads.update([{"adId": "505", "creative": MANUAL_CREATIVE}])
+
+
+def test_ad_update_refuses_a_format_whose_update_body_amazon_does_not_document(
+    us: ProfileClient,
+) -> None:
+    """Only manualCollection and autoCollection have a documented update body. Sending a
+    guessed shape to a video creative endpoint is the same silent-success risk again.
+    """
+    with pytest.raises(ValueError, match="cannot update a 'video' creative"):
+        us.sb.ads.update([{"adId": "505", "adFormat": "video", "creative": MANUAL_CREATIVE}])
+
+
+def test_ad_creatives_lists_every_version_so_moderation_can_be_told_from_a_lost_write(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """A read of the ad returns the published creative alone, so an ad awaiting moderation
+    is indistinguishable from one whose update never landed. This list is the difference.
+    """
+    listed = api.post(f"{NA}/sb/ads/creatives/list").mock(
+        side_effect=[
+            Response(
+                200,
+                json={
+                    "creatives": [
+                        {"adId": "505", "creativeVersion": "1", "creativeStatus": "PUBLISHED"}
+                    ],
+                    "nextToken": "more",
+                },
+            ),
+            Response(
+                200,
+                json={
+                    "creatives": [
+                        {
+                            "adId": "505",
+                            "creativeVersion": "2",
+                            "creativeStatus": "SUBMITTED_FOR_MODERATION",
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+
+    versions = us.sb.ads.creatives("505")
+
+    assert [(c["creativeVersion"], c["creativeStatus"]) for c in versions] == [
+        ("1", "PUBLISHED"),
+        ("2", "SUBMITTED_FOR_MODERATION"),
+    ]
+    assert json.loads(listed.calls[0].request.content) == {"adId": "505"}
+    assert json.loads(listed.calls[1].request.content) == {"adId": "505", "nextToken": "more"}
+    assert listed.calls.last.request.headers["Content-Type"] == (
+        "application/vnd.sbAdCreativeResource.v4+json"
+    )
+
+
 def test_the_mcp_server_lists_sponsored_brands_ad_groups_and_ads(
     api: respx.MockRouter, tools: AdsTools
 ) -> None:

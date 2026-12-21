@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `sb.ads.creatives(ad_id)`: every creative version of one Sponsored Brands ad, through
+  `POST /sb/ads/creatives/list`, with the `creativeStatus` Amazon's moderation sets. A read
+  of an ad returns its published creative alone, so an ad whose new version is still being
+  moderated reads exactly like one whose update was never applied. This is the only call
+  that tells those apart.
+
 - `sb.targets` (`SbTargetsResource`, `SbTarget`): list, update and archive Sponsored
   Brands product targets through the v3 `/sb/targets` API, and plan them like any other
   kind (`sb.targets`, `sb_targets` in the CLI and MCP server). Amazon answers a target
@@ -26,6 +32,28 @@ All notable changes to this project are documented here. The format follows
   Apache boilerplate and is machine readable.
 
 ### Fixed
+
+- A Sponsored Brands ad update no longer reports a creative change as applied without
+  making it. `sb.ads` listed `creative` and `landingPage` as updatable and sent them to
+  `PUT /sb/v4/ads`, whose request schema is `adId`, `name` and `state`. Amazon drops the
+  rest, answers 207 `SUCCESS` for the item anyway, and moves only `lastUpdateDate`, so the
+  ad kept its old products and headline while every signal said the write had landed, and a
+  change plan recorded the row as accepted. `update` now routes a creative to
+  `POST /sb/ads/creatives/{adFormat}`, which publishes a new creative version, and reads
+  that endpoint's answer from the `creatives` key it returns rather than the `ads` key the
+  request is sent under. An item must name its `adFormat`, because the endpoint and the
+  fields it accepts both follow from it, and only `manualCollection` and `autoCollection`
+  are sent at all: Amazon's v4 spec documents an update body for those two, and guessing at
+  the others would risk the same silent success. One item may change its creative or its
+  name and state, not both, since the two go to different endpoints and Amazon numbers
+  results by position within one request; results from both endpoints are renumbered to the
+  caller's own indexes. A `landingPage` on the ad is folded into the creative, which is
+  where this endpoint takes it, and creative fields a read returns but the update schema
+  does not name are dropped instead of being sent back.
+
+  **If you edited a Sponsored Brands creative through this library, check it.** The write
+  was reported as successful and did not happen. `sb.ads.creatives(ad_id)` lists the
+  versions that really exist.
 
 - A path parameter can no longer send a catalogued operation to a different endpoint.
   `ProfileClient.call`, which the MCP server's `call_operation` and `adsctl ops call`

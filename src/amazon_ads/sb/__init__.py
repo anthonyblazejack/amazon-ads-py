@@ -25,14 +25,19 @@ array and ``nextToken`` paging (and no target id filter), and an update is
 ``updateTargetSuccessResults`` and ``updateTargetErrorResults``, matched to the request by
 ``targetRequestIndex``.
 
-Ad groups follow the shared v4 contract outright. Ads follow it for listing, updating and
-archiving, but not for creation: Amazon gives each ad format its own create endpoint, so
-:class:`SbAdsResource` routes a create by the item's ``adFormat``.
+Ad groups follow the shared v4 contract outright. Ads follow it for listing and archiving
+only. Each ad format has its own create endpoint, so :class:`SbAdsResource` routes a create
+by the item's ``adFormat``, and an update is split in two: ``PUT /sb/v4/ads`` takes an ad's
+name and state, while its creative is published as a new version through
+``POST /sb/ads/creatives/{adFormat}``. Sending a creative to the first of those is the one
+write in this client that Amazon answers with success and does not act on, so the split is
+not a convenience.
 """
 
 from __future__ import annotations
 
 import builtins
+import dataclasses
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -113,10 +118,38 @@ ADS = EntitySpec(
     id_field="adId",
     id_filter="adIdFilter",
     model=SbAd,
-    updatable=frozenset({"adId", "name", "state", "creative", "landingPage"}),
+    # PUT /sb/v4/ads takes these three fields and nothing else. A creative or landing page
+    # sent here is dropped by Amazon, which still answers 207 success for the fields it did
+    # read, so such an update looks applied and changes nothing. SbAdsResource.update routes
+    # those fields to the format's creative endpoint instead of letting them through here.
+    updatable=frozenset({"adId", "name", "state"}),
     max_batch=10,
     max_filter_ids=10,
 )
+
+# Fields that live on an ad's creative rather than on the ad row.
+CREATIVE_FIELDS = frozenset({"creative", "landingPage"})
+
+# The creative fields each format's update endpoint accepts, from the v4 request schemas.
+# Amazon documents an update body for these two formats only; the other endpoints under
+# /sb/ads/creatives are "create a new version" calls whose body the spec does not describe,
+# so this client refuses to guess at them. A read returns more than these fields
+# (creativeStatus, creativeVersion and the collection type), and those are dropped rather
+# than sent back, the way an ordinary update drops fields Amazon will not change.
+CREATIVE_UPDATABLE: Mapping[str, frozenset[str]] = {
+    "autoCollection": frozenset(
+        {"asinExclusions", "brandLogoAssetID", "brandLogoCrop", "brandName"}
+    ),
+    "manualCollection": frozenset(
+        {"asins", "brandLogoAssetID", "brandLogoCrop", "brandName", "landingPage", "title"}
+    ),
+}
+
+# Amazon answers a creative update under "creatives", not under "ads" as the request is
+# sent, and names the new version in each success entry.
+CREATIVES_RESULT_KEY = "creatives"
+CREATIVES_PATH = "/sb/ads/creatives"
+CREATIVES_LIST_MEDIA_TYPE = "application/vnd.sbAdCreativeResource.v4+json"
 
 # The ad formats that have a create endpoint under /sb/v4/ads/{format}. The console calls
 # productCollection "Collections": a brand headline beside several of the brand's products.
@@ -159,6 +192,156 @@ class SbAdsResource(SpResource[SbAd]):
                 f"expected one of {', '.join(AD_FORMATS)}"
             )
         return self._write("POST", f"{self.spec.path}/{ad_format}", payloads)
+
+    def update(self, items: Sequence[EntityInput]) -> BatchResult[dict[str, Any]]:
+        """Update ads, sending creative changes to the endpoint that can apply them.
+
+        An ad's name and state are changed with ``PUT /sb/v4/ads``. Its creative is not:
+        that request accepts only ``adId``, ``name`` and ``state``, and Amazon answers
+        success for those while dropping anything else, so a creative sent there is lost
+        without an error. A creative change goes to
+        ``POST /sb/ads/creatives/{adFormat}``, which publishes a new creative version, and
+        the item must name its ``adFormat`` because the path and the accepted fields
+        depend on it.
+
+        A landing page is accepted inside the creative on this endpoint, while a read
+        returns it beside the creative on the ad, so ``landingPage`` given at the ad level
+        is folded into the creative here.
+
+        One item changes either its creative or its name and state, not both: the two go to
+        different endpoints, and Amazon reports results by position in the request, so one
+        item cannot carry one index in two answers.
+        """
+        creative_items: builtins.list[tuple[int, str, dict[str, Any]]] = []
+        plain_items: builtins.list[tuple[int, dict[str, Any]]] = []
+        for position, item in enumerate(items):
+            payload = _to_payload(item)
+            if self.spec.id_field not in payload:
+                raise ValueError(f"Update items need {self.spec.id_field}: {payload}")
+            wanted = {k: v for k, v in payload.items() if k in CREATIVE_FIELDS}
+            named = {k for k in payload if k in self.spec.updatable} - {self.spec.id_field}
+            if wanted and named:
+                raise ValueError(
+                    "a Sponsored Brands ad update changes either its creative or its "
+                    f"{', '.join(sorted(named))}, not both in one item "
+                    f"({payload[self.spec.id_field]}): Amazon takes them on different "
+                    "endpoints, so send one call for each"
+                )
+            if wanted:
+                creative_items.append(
+                    (
+                        position,
+                        self._creative_format(payload),
+                        {
+                            self.spec.id_field: payload[self.spec.id_field],
+                            "creative": self._creative_payload(payload, wanted),
+                        },
+                    )
+                )
+            else:
+                plain_items.append((position, self._update_payload(item)))
+
+        result: BatchResult[dict[str, Any]] = BatchResult()
+        if plain_items:
+            sent = [_coerce_object_fields(p, self.spec) for _, p in plain_items]
+            result.extend(
+                _at_positions(self._write("PUT", self.spec.path, sent), [i for i, _ in plain_items])
+            )
+        by_format: dict[str, builtins.list[tuple[int, dict[str, Any]]]] = {}
+        for position, ad_format, payload in creative_items:
+            by_format.setdefault(ad_format, []).append((position, payload))
+        for ad_format, group in by_format.items():
+            answer = self._write(
+                "POST",
+                f"{CREATIVES_PATH}/{ad_format}",
+                [p for _, p in group],
+                result_key=CREATIVES_RESULT_KEY,
+            )
+            result.extend(_at_positions(answer, [i for i, _ in group]))
+        return result
+
+    def _creative_format(self, payload: Mapping[str, Any]) -> str:
+        ad_format = str(payload.get("adFormat") or "")
+        if not ad_format:
+            raise ValueError(
+                "a Sponsored Brands creative update needs adFormat, because each format "
+                "has its own endpoint and accepts different fields; expected one of "
+                f"{', '.join(sorted(CREATIVE_UPDATABLE))}"
+            )
+        if ad_format not in CREATIVE_UPDATABLE:
+            known = ad_format in AD_FORMATS
+            raise ValueError(
+                f"this client cannot update a {ad_format!r} creative"
+                + (
+                    "; Amazon's v4 spec describes an update body only for "
+                    f"{', '.join(sorted(CREATIVE_UPDATABLE))}"
+                    if known
+                    else f"; unknown ad format, expected one of {', '.join(AD_FORMATS)}"
+                )
+            )
+        return ad_format
+
+    @staticmethod
+    def _creative_payload(payload: Mapping[str, Any], wanted: Mapping[str, Any]) -> dict[str, Any]:
+        creative = dict(wanted.get("creative") or {})
+        landing_page = wanted.get("landingPage") or creative.get("landingPage")
+        if landing_page is not None:
+            creative["landingPage"] = landing_page
+        allowed = CREATIVE_UPDATABLE[str(payload["adFormat"])]
+        return {k: v for k, v in creative.items() if k in allowed}
+
+    def creatives(
+        self,
+        ad_id: str | int,
+        *,
+        statuses: Sequence[str] | None = None,
+        versions: Sequence[str] | None = None,
+    ) -> builtins.list[dict[str, Any]]:
+        """Every creative version of one ad, newest first is not guaranteed.
+
+        This is the only way to tell a creative update that Amazon is still moderating
+        from one it never applied: a read of the ad returns the published version alone,
+        so an ad whose new version is in review looks unchanged. Each entry carries
+        ``creativeVersion`` and a ``creativeStatus`` such as
+        ``SUBMITTED_FOR_MODERATION``, ``REJECTED_BY_MODERATION`` or ``PUBLISHED``.
+        """
+        body: dict[str, Any] = {"adId": str(ad_id)}
+        if statuses:
+            body["creativeStatusFilter"] = list(statuses)
+        if versions:
+            body["creativeVersionFilter"] = list(versions)
+        out: builtins.list[dict[str, Any]] = []
+        while True:
+            answer = self._client.request(
+                "POST",
+                f"{CREATIVES_PATH}/list",
+                json=body,
+                content_type=CREATIVES_LIST_MEDIA_TYPE,
+            ).json()
+            out.extend(answer.get("creatives") or [])
+            token = answer.get("nextToken")
+            if not token:
+                return out
+            body["nextToken"] = token
+
+
+def _at_positions(
+    answer: BatchResult[dict[str, Any]], positions: Sequence[int]
+) -> BatchResult[dict[str, Any]]:
+    """Move each result's index from its place in one request to its place in the call.
+
+    An ad update is split across endpoints, so a result's index counts within the request
+    it was sent in. The caller numbers its items once, and every result must carry that
+    number instead.
+    """
+    moved: BatchResult[dict[str, Any]] = BatchResult()
+    for success in answer.successes:
+        at = positions[success.index] if 0 <= success.index < len(positions) else -1
+        moved.successes.append(dataclasses.replace(success, index=at))
+    for error in answer.errors:
+        at = positions[error.index] if 0 <= error.index < len(positions) else -1
+        moved.errors.append(dataclasses.replace(error, index=at))
+    return moved
 
 
 @dataclass(frozen=True)
@@ -344,18 +527,31 @@ class SbV3Resource(SpResource[Any]):
         return _normalize(payload)
 
     def _write(
-        self, method: str, path: str, payloads: builtins.list[dict[str, Any]]
+        self,
+        method: str,
+        path: str,
+        payloads: builtins.list[dict[str, Any]],
+        *,
+        request_key: str | None = None,
+        result_key: str | None = None,
+        result_id_field: str | None = None,
+        media_type: str | None = None,
     ) -> BatchResult[dict[str, Any]]:
+        # The v3 keyword endpoints send a bare JSON array and answer a list in request
+        # order, so there is no wrapper key to override; the arguments are accepted to keep
+        # one signature across the resources and are unused here.
+        del request_key, result_id_field
         return self._send(
             payloads,
             lambda chunk: self._client.request(
                 method,
                 path,
                 json=chunk,
-                content_type="application/json",
+                content_type=media_type or "application/json",
                 accept=self.spec.write_accept,
             ).json(),
             repeatable=method != "POST",
+            result_key=result_key,
         )
 
 

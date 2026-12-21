@@ -41,7 +41,11 @@ comes back as a per-item 207 error. The limits below were read from that page on
 ## Writes
 - Batch writes answer 207 Multi-Status and succeed or fail per item, even when every
   item failed. Always read the per-item results (this client's BatchResult). Amazon's
-  per-item results are the record of what changed; no read-back is needed.
+  per-item results are the record of what changed, with one exception: an endpoint ignores
+  a field its request schema does not list and still reports the item as a success, so a
+  write carrying such a field is reported as applied and changes nothing. Send only the
+  fields an endpoint documents, and see the Sponsored Brands creative note below for the
+  case where that bites.
 - Single items inside a batch can be throttled (throttledError) while the rest succeed.
   The client resends those alone. Bid errors carry the allowed lowerLimit and upperLimit.
 - Create and update accept at most 1000 items per call; the client chunks for you.
@@ -149,7 +153,29 @@ comes back as a per-item 207 error. The limits below were read from that page on
 - An ad group takes no bid. The bid lives on the campaign's keywords, so an ad group is
   only a name, a state and its campaign id.
 - The creative and landing page belong to the ad, not the campaign, so changing which
-  products an ad shows is an ad update and never a campaign update.
+  products an ad shows is an ad update and never a campaign update. It is not, however, a
+  PUT /sb/v4/ads: that request takes adId, name and state and nothing else. A creative sent
+  there is dropped and Amazon answers 207 SUCCESS for the item anyway, with no error and no
+  warning, so the ad keeps its old products and headline while the write looks applied.
+  Only lastUpdateDate moves. The creative goes to POST /sb/ads/creatives/{adFormat}, which
+  publishes a new creative version; Amazon's v4 spec gives an update body for
+  manualCollection and autoCollection only, as {"ads": [{"adId", "creative"}]}, and answers
+  under "creatives" rather than "ads". This client's sb.ads update splits an item between
+  the two endpoints by the fields it carries and refuses to send a creative any other way.
+- A read of an ad returns its published creative alone, so an ad whose new version is still
+  being moderated reads exactly like one whose update was never applied, and
+  creativeVersion stays where it was. POST /sb/ads/creatives/list, this client's
+  sb.ads.creatives(ad_id), is the only way to tell them apart: it lists every version with a
+  creativeStatus such as SUBMITTED_FOR_MODERATION, REJECTED_BY_MODERATION or PUBLISHED. Its
+  creativeTypeFilter has no MANUAL_COLLECTION value, so do not filter a manual collection
+  ad by type.
+- An author account can be refused a collection ad over one ASIN:
+  AUTHOR_LANDING_PAGE_ASINS_NOT_BELONG_TO_BRAND, "Landing Page has ASIN(s) that do not
+  belong to the Author brand", names the landing page but is raised for a product in the
+  creative that the brand does not own in that marketplace. The same ASIN can be accepted
+  in one marketplace and refused in another, and a different edition of the same book (a
+  Kindle beside a paperback) can be accepted in its place, so the cause is the brand's
+  catalog rather than the request. There is nothing to fix in the payload.
 
 ## Billing invoices (GET /invoices, GET /invoices/{invoiceId})
 - Both answer 406 Not Acceptable with an empty body to the only Accept type their spec
