@@ -42,8 +42,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from amazon_ads.batch import BatchResult
-from amazon_ads.errors import NotFoundError
+from amazon_ads.batch import BatchError, BatchResult
+from amazon_ads.errors import AmazonAdsError, NotFoundError
 from amazon_ads.models import (
     SbAd,
     SbAdGroup,
@@ -145,6 +145,18 @@ CREATIVE_UPDATABLE: Mapping[str, frozenset[str]] = {
     ),
 }
 
+# What each format's update schema requires. The endpoint replaces the creative instead of
+# patching it, so a body without these publishes an ad that has lost them.
+CREATIVE_REQUIRED: Mapping[str, frozenset[str]] = {
+    "manualCollection": frozenset({"asins", "brandName"}),
+    "autoCollection": frozenset({"brandName"}),
+}
+
+# Keys a read returns on the ad row that an update cannot send. A caller editing an ad it
+# has just read passes the whole row back, so these are dropped; any other unknown key is
+# refused, because PUT /sb/v4/ads answers success for a body holding nothing but the id.
+AD_READ_ONLY = frozenset({"adGroupId", "campaignId", "extendedData"})
+
 # Keys a creative read returns that no update body accepts. They are dropped rather than
 # sent back, so a caller can pass a creative it has just read. Any other unrecognised key
 # is refused instead of dropped: the whole point of this module's creative handling is
@@ -224,8 +236,25 @@ class SbAdsResource(SpResource[SbAd]):
             payload = _to_payload(item)
             if self.spec.id_field not in payload:
                 raise ValueError(f"Update items need {self.spec.id_field}: {payload}")
+            unknown = sorted(
+                set(payload) - self.spec.updatable - CREATIVE_FIELDS - AD_READ_ONLY - {"adFormat"}
+            )
+            if unknown:
+                raise ValueError(
+                    f"a Sponsored Brands ad update does not take {', '.join(unknown)} "
+                    f"({payload[self.spec.id_field]}); PUT /sb/v4/ads changes "
+                    f"{', '.join(sorted(self.spec.updatable - {self.spec.id_field}))}, a "
+                    "creative goes to the creatives endpoint, and a key neither takes is "
+                    "sent as nothing while Amazon still answers success"
+                )
             wanted = {k: v for k, v in payload.items() if k in CREATIVE_FIELDS}
             named = {k for k in payload if k in self.spec.updatable} - {self.spec.id_field}
+            if not wanted and not named:
+                raise ValueError(
+                    f"a Sponsored Brands ad update for {payload[self.spec.id_field]} names "
+                    "no field to change; it would be sent as the id alone and answered with "
+                    "success"
+                )
             if wanted and named:
                 raise ValueError(
                     "a Sponsored Brands ad update changes either its creative or its "
@@ -257,12 +286,28 @@ class SbAdsResource(SpResource[SbAd]):
         for position, ad_format, payload in creative_items:
             by_format.setdefault(ad_format, []).append((position, payload))
         for ad_format, group in by_format.items():
-            answer = self._write(
-                "POST",
-                f"{CREATIVES_PATH}/{ad_format}",
-                [p for _, p in group],
-                result_key=CREATIVES_RESULT_KEY,
-            )
+            try:
+                answer = self._write(
+                    "POST",
+                    f"{CREATIVES_PATH}/{ad_format}",
+                    [p for _, p in group],
+                    result_key=CREATIVES_RESULT_KEY,
+                )
+            except AmazonAdsError as exc:
+                # One call can reach both endpoints, and the name and state sent to the
+                # first are already applied by the time the second fails. Letting the
+                # error out would throw those results away, and the caller would have no
+                # record of what Amazon accepted and so nothing to roll back.
+                for index, _ in group:
+                    result.errors.append(
+                        BatchError(
+                            index=index,
+                            item=None,
+                            code=type(exc).__name__,
+                            message=str(exc),
+                        )
+                    )
+                continue
             result.extend(_at_positions(answer, [i for i, _ in group]))
         return result
 
@@ -300,7 +345,14 @@ class SbAdsResource(SpResource[SbAd]):
         """
         ad_format = str(payload["adFormat"])
         creative = dict(wanted.get("creative") or {})
-        landing_page = wanted.get("landingPage") or creative.get("landingPage")
+        outer = wanted.get("landingPage")
+        inner = creative.get("landingPage")
+        if outer is not None and inner is not None and outer != inner:
+            raise ValueError(
+                f"ad {payload.get('adId')} gives two different landing pages, one beside "
+                "the creative and one inside it; only one is sent, so say which"
+            )
+        landing_page = outer if outer is not None else inner
         if landing_page is not None:
             creative["landingPage"] = landing_page
         allowed = CREATIVE_UPDATABLE[ad_format]
@@ -318,6 +370,21 @@ class SbAdsResource(SpResource[SbAd]):
                 f"a creative update for ad {payload.get('adId')} names no field this"
                 f" {ad_format} endpoint can apply; it would report success and change"
                 " nothing"
+            )
+        empty = sorted(k for k, v in body.items() if v is None or v == "" or v == [])
+        if empty:
+            raise ValueError(
+                f"a {ad_format} creative for ad {payload.get('adId')} has no value for"
+                f" {', '.join(empty)}; the endpoint replaces the creative, so an empty"
+                " value is published rather than ignored"
+            )
+        missing = sorted(CREATIVE_REQUIRED.get(ad_format, frozenset()) - set(body))
+        if missing:
+            raise ValueError(
+                f"a {ad_format} creative for ad {payload.get('adId')} leaves out"
+                f" {', '.join(missing)}, which Amazon requires; the endpoint replaces the"
+                " creative rather than changing part of it, so a field left out is not"
+                " carried over from the version before it"
             )
         return body
 

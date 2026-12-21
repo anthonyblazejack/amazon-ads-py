@@ -16,6 +16,25 @@ All notable changes to this project are documented here. The format follows
   and warn that a creative rollback does not match the live creative until the new version
   has cleared moderation, and that it restores the landing page that was there before.
 
+- An `sb.ads` update whose fields the ad row cannot change is refused. `PUT /sb/v4/ads`
+  answers 207 SUCCESS for a body holding nothing but `adId`, so a misspelt key was filtered
+  away and the call came back as one applied item with nothing changed. An item left with
+  nothing to change at all is refused for the same reason.
+
+- `manualCollection` and `autoCollection` creatives are checked against what Amazon requires
+  and against empty values, two landing pages in one item are refused rather than one being
+  discarded by truthiness, and a failure at the creatives endpoint no longer discards the
+  name or state the ad endpoint applied first in the same call.
+
+- `ChangePlan.apply(check_drift=True)` can now pass for a creative row. The library's own
+  drift check compared whole objects, and a read always adds `creativeStatus` and
+  `creativeVersion` to what was sent, so such a row could never clear it. The same four
+  read-only keys the app ignores now come off both sides.
+
+- A rollback no longer claims to restore a landing page it does not carry, and now says when
+  a changed field had no before value and so is not restored at all. An accepted item whose
+  index Amazon reports outside the request is reported rather than charged to the last row.
+
 - A creative field the chosen format's update schema does not list is refused instead of
   dropped. The endpoint replaces the creative rather than patching it and answers 207
   SUCCESS for a body it understands only in part, so a dropped field was reported as

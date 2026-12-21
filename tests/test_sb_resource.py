@@ -853,3 +853,161 @@ def test_the_rollback_of_a_creative_update_can_be_sent(
 
     assert result.ok
     assert json.loads(post.calls.last.request.content)["ads"][0]["creative"] == MANUAL_CREATIVE
+
+
+def test_a_misspelt_field_on_an_ad_update_is_refused(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """PUT /sb/v4/ads answers success for a body holding nothing but the id.
+
+    A key the ad row cannot change was filtered away, so an update naming only such keys
+    went out as {"adId": ...} and came back as one success: the same silent loss as sending
+    a creative there, and the likeliest way to hit it is a typo.
+    """
+    put = api.put(f"{NA}/sb/v4/ads").mock(
+        return_value=Response(
+            207, json={"ads": {"success": [{"index": 0, "adId": "505"}], "error": []}}
+        )
+    )
+
+    with pytest.raises(ValueError, match="does not take creatve, headline"):
+        us.sb.ads.update([{"adId": "505", "creatve": MANUAL_CREATIVE, "headline": "New"}])
+
+    assert not put.calls
+
+
+def test_an_ad_update_with_nothing_to_change_is_refused(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """An item carrying only its id would be answered with success and change nothing."""
+    api.put(f"{NA}/sb/v4/ads").mock(
+        return_value=Response(
+            207, json={"ads": {"success": [{"index": 0, "adId": "505"}], "error": []}}
+        )
+    )
+
+    with pytest.raises(ValueError, match="names no field to change"):
+        us.sb.ads.update([{"adId": "505", "adGroupId": "404"}])
+
+
+def test_two_different_landing_pages_in_one_item_are_refused(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """Only one is sent, and which one depended on truthiness, so the other vanished."""
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    with pytest.raises(ValueError, match="two different landing pages"):
+        us.sb.ads.update(
+            [
+                {
+                    "adId": "505",
+                    "adFormat": "manualCollection",
+                    "landingPage": {"pageType": "PRODUCT_LIST"},
+                    "creative": {
+                        **MANUAL_CREATIVE,
+                        "landingPage": {"pageType": "STORE", "url": "https://example.test/s"},
+                    },
+                }
+            ]
+        )
+
+
+def test_a_creative_without_the_fields_amazon_requires_is_refused(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """The endpoint replaces the creative, so a body naming only the headline publishes an
+    ad that has lost its ASINs. An empty value is published rather than ignored."""
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    with pytest.raises(ValueError, match="leaves out asins, brandName"):
+        us.sb.ads.update(
+            [{"adId": "505", "adFormat": "manualCollection", "creative": {"title": "New"}}]
+        )
+
+    with pytest.raises(ValueError, match="no value for asins"):
+        us.sb.ads.update(
+            [
+                {
+                    "adId": "505",
+                    "adFormat": "manualCollection",
+                    "creative": {**MANUAL_CREATIVE, "asins": []},
+                }
+            ]
+        )
+
+
+def test_a_creative_endpoint_failure_keeps_what_the_ad_row_already_applied(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """One call can reach both endpoints, and the first is applied before the second runs.
+
+    Letting the second request's error out threw the accepted name change away, leaving the
+    caller with no record of it and so nothing to roll back.
+    """
+    put = api.put(f"{NA}/sb/v4/ads").mock(
+        return_value=Response(
+            207, json={"ads": {"success": [{"index": 0, "adId": "505"}], "error": []}}
+        )
+    )
+    api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(
+        return_value=Response(400, json={"message": "no"})
+    )
+
+    result = us.sb.ads.update(
+        [
+            {"adId": "505", "name": "renamed"},
+            {"adId": "707", "adFormat": "manualCollection", "creative": MANUAL_CREATIVE},
+        ]
+    )
+
+    assert put.calls
+    assert [s.index for s in result.successes] == [0]
+    assert [e.index for e in result.errors] == [1]
+
+
+def test_a_creative_row_passes_the_drift_check_once_its_version_is_published(
+    api: respx.MockRouter, us: ProfileClient
+) -> None:
+    """The library's own drift check compared whole objects, so a creative row could never
+    pass it: a read always adds creativeStatus and creativeVersion to what was sent."""
+    api.post(f"{NA}/sb/v4/ads/list").mock(
+        return_value=Response(
+            200,
+            json={
+                "ads": [
+                    {
+                        "adId": "505",
+                        "creative": {
+                            **MANUAL_CREATIVE,
+                            "creativeStatus": "PUBLISHED",
+                            "creativeVersion": "2",
+                            "type": "MANUAL_COLLECTION",
+                        },
+                    }
+                ]
+            },
+        )
+    )
+    post = api.post(f"{NA}/sb/ads/creatives/manualCollection").mock(return_value=creatives_ok())
+
+    plan = ChangePlan.new(
+        profile_id=US_PROFILE,
+        country_code="US",
+        changes=[
+            PlannedChange(
+                kind="sb.ads",
+                id="505",
+                op="update",
+                before={"creative": dict(MANUAL_CREATIVE)},
+                after={
+                    "adFormat": "manualCollection",
+                    "creative": {**MANUAL_CREATIVE, "title": "Three more mysteries"},
+                },
+            )
+        ],
+    )
+
+    result = plan.apply(us, check_drift=True)
+
+    assert result.ok
+    assert post.calls

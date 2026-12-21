@@ -75,6 +75,15 @@ class PlanResult:
         for key, result in self.results.items():
             op, _, kind = key.partition(" ")
             for success in result.successes:
+                if not 0 <= success.index < len(self._changes_by_key[key]):
+                    # _at_positions renumbers an index Amazon reported outside the request
+                    # to -1. Indexing with it would attribute the success to the last row
+                    # of the group and roll back something Amazon never touched.
+                    warnings.append(
+                        f"{kind}: Amazon answered with an index outside the request, so one"
+                        " accepted item could not be matched to a row and is not rolled back"
+                    )
+                    continue
                 change = self._changes_by_key[key][success.index]
                 if op == "update":
                     inverted, notes = _invert_update(change)
@@ -274,7 +283,7 @@ class ChangePlan:
                     entity = current.get(str(change.id))
                     now = entity.to_api() if entity is not None else {}
                     for key, expected in change.before.items():
-                        if now.get(key) != expected:
+                        if _drifted(kind, key, now.get(key), expected):
                             drifted.append(
                                 {
                                     "kind": kind,
@@ -362,6 +371,27 @@ class ChangePlan:
         return cls.from_json(Path(path).expanduser().read_text())
 
 
+# Keys a read returns inside one of these objects that no update can send back. They come
+# off both sides before the comparison, so a row recording the creative it means to replace
+# is not called drift over the status and version Amazon added to it. Everything else is
+# compared whole: comparing only the keys a row named would pass a row stating part of an
+# object the write replaces entirely.
+READ_ONLY_OBJECT_KEYS: Mapping[tuple[str, str], frozenset[str]] = {
+    ("sb.ads", "creative"): frozenset(
+        {"collectionType", "creativeStatus", "creativeVersion", "type"}
+    ),
+}
+
+
+def _drifted(kind: str, field: str, actual: Any, expected: Any) -> bool:
+    """Whether the live value differs from what the plan recorded."""
+    ignore = READ_ONLY_OBJECT_KEYS.get((kind, field))
+    if ignore and isinstance(expected, dict) and isinstance(actual, dict):
+        strip = {k: v for k, v in actual.items() if k not in ignore}
+        return strip != {k: v for k, v in expected.items() if k not in ignore}
+    return bool(actual != expected)
+
+
 # Fields an update carries to reach the right endpoint rather than to describe a change.
 # They have no previous value and are never compared against the live account, so an
 # inverted update has to copy them from the change it reverses; without them the write is
@@ -386,14 +416,29 @@ def _invert_update(change: PlannedChange) -> tuple[PlannedChange | None, list[st
     for routing in ROUTING_FIELDS.get(change.kind, frozenset()):
         if routing in change.after:
             after[routing] = change.after[routing]
-    if change.kind == "sb.ads" and "creative" in restorable:
+    unstated = sorted(
+        k
+        for k in change.after
+        if k not in change.before and k not in ROUTING_FIELDS.get(change.kind, frozenset())
+    )
+    if unstated:
         notes.append(
+            f"{change.kind} {change.id}: {', '.join(unstated)} had no before value, so this"
+            " rollback does not restore it"
+        )
+    if change.kind == "sb.ads" and ("creative" in restorable or "landingPage" in restorable):
+        note = (
             f"{change.kind} {change.id}: a creative update publishes a new version that"
             " Amazon moderates, and a read returns the version still serving, so this"
             " row's before value does not match the live creative until the new version"
-            " is published; it also restores the previous landing page, which Amazon may"
-            " refuse if it rejected that landing page before"
+            " is published"
         )
+        if "landingPage" in restorable:
+            note += (
+                "; it also restores the previous landing page, which Amazon may refuse if"
+                " it rejected that landing page before"
+            )
+        notes.append(note)
     return (
         PlannedChange(
             kind=change.kind,

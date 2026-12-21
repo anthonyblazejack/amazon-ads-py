@@ -196,6 +196,10 @@ comes back as a per-item 207 error. The limits below were read from that page on
   type), rather than sending a body that changes nothing. autoCollection takes none of
   asins, landingPage or title: moving an autoCollection ad's landing page is not something
   this endpoint can do.
+- PUT /sb/v4/ads answers 207 SUCCESS for a body holding nothing but adId, so an update whose
+  fields the ad row cannot change reads as one applied item while nothing moved. A misspelt
+  key is the usual way in. This client refuses a key the ad row does not take and refuses an
+  item left with nothing to change.
 - POST /sb/ads/creatives/list answers 404 NOT_FOUND, "No creative version found for
   creativeId: <id> and startVersion: null", for an ad whose creative has never been written
   through this API, even while a read of the ad returns that creative with
